@@ -3,8 +3,11 @@
 import type React from "react";
 import { useEffect, useId, useRef, useState } from "react";
 
-export interface LiquidGlassProps {
-    // Core effect options
+/* ------------------------------------------------------------------ */
+/* Public props                                                        */
+/* ------------------------------------------------------------------ */
+
+export interface LiquidGlassOwnProps {
     borderRadius?: number;
     blur?: number;
     contrast?: number;
@@ -13,20 +16,28 @@ export interface LiquidGlassProps {
     shadowIntensity?: number;
     displacementScale?: number;
     elasticity?: number;
-
-    // Customization
     className?: string;
     style?: React.CSSProperties;
     children?: React.ReactNode;
-
-    // Advanced
-    as?: React.ElementType;
     filterId?: string;
 }
 
+/**
+ * Polymorphic props: when `as="button"`, native button props
+ * (`onClick`, `disabled`, `type`, `aria-*`, ...) are accepted and typed.
+ * When `as` is omitted, defaults to `div`.
+ */
+export type LiquidGlassProps<C extends React.ElementType = "div"> =
+    LiquidGlassOwnProps & {
+        as?: C;
+    } & Omit<React.ComponentPropsWithoutRef<C>, keyof LiquidGlassOwnProps | "as">;
+
+/* ------------------------------------------------------------------ */
+/* Shader helpers                                                      */
+/* ------------------------------------------------------------------ */
+
 const XLINK_NS = "http://www.w3.org/1999/xlink";
 
-/** Hermite smoothstep between a and b. */
 function smoothStep(a: number, b: number, t: number): number {
     const x = Math.max(0, Math.min(1, (t - a) / (b - a)));
     return x * x * (3 - 2 * x);
@@ -36,10 +47,7 @@ function length(x: number, y: number): number {
     return Math.sqrt(x * x + y * y);
 }
 
-/**
- * Signed distance field for a rounded rectangle centered at (0, 0).
- * w/h are half-extents in normalized UV space.
- */
+/** Signed distance field for a rounded rectangle centered at (0, 0). */
 function roundedRectSDF(
     x: number,
     y: number,
@@ -56,8 +64,11 @@ function roundedRectSDF(
     );
 }
 
-const LiquidGlass: React.FC<LiquidGlassProps> = ({
-    // Default matches README ("20"). Pass 0 explicitly for flat panels.
+/* ------------------------------------------------------------------ */
+/* Component                                                           */
+/* ------------------------------------------------------------------ */
+
+export default function LiquidGlass<C extends React.ElementType = "div">({
     borderRadius = 20,
     blur = 0.25,
     contrast = 1.2,
@@ -70,10 +81,14 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
     className = "",
     style = {},
     children,
-    as: Component = "div",
     filterId,
-}) => {
-    // Use HTMLElement so the component can be rendered with `as` (div, section, ...).
+    as,
+    ...rest
+}: LiquidGlassProps<C>) {
+    // Cast to `any` internally so JSX accepts arbitrary native props/spread.
+    // The public API is still strictly typed by LiquidGlassProps<C>.
+    const Component = (as ?? "div") as React.ComponentType<any>;
+
     const containerRef = useRef<HTMLElement | null>(null);
     const svgRef = useRef<SVGSVGElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -81,24 +96,19 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
     const feDisplacementMapRef = useRef<SVGFEDisplacementMapElement | null>(null);
 
     const reactId = useId();
-    // Sanitize the React id (it contains ":" by default) for use in SVG ids / URLs.
-    const id = filterId || `liquid-glass-${reactId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+    const id =
+        filterId ||
+        `liquid-glass-${reactId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
 
-    // Start with a reasonable default; ResizeObserver updates it on mount.
     const [size, setSize] = useState({ width: 300, height: 200 });
     const { width, height } = size;
 
-    // The displacement map is generated at CSS pixel resolution.
-    // Increase to window.devicePixelRatio for sharper maps on HiDPI displays if needed.
     const canvasDPI = 1;
 
-    // ---------------------------------------------------------------------
-    // 1) Track the element's border-box size.
-    //
-    // We must use borderBoxSize (not contentRect), otherwise padding/borders
-    // make the filter region smaller than the painted element and the edge
-    // (e.g. the top-right corner next to the clock) stays outside the effect.
-    // ---------------------------------------------------------------------
+    // -----------------------------------------------------------------
+    // Track border-box size (NOT contentRect — padding/borders must be
+    // included so the filter covers the full painted element).
+    // -----------------------------------------------------------------
     useEffect(() => {
         const el = containerRef.current;
         if (!el) return;
@@ -107,19 +117,19 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
             const rw = Math.max(1, Math.round(w));
             const rh = Math.max(1, Math.round(h));
             setSize((prev) =>
-                prev.width === rw && prev.height === rh ? prev : { width: rw, height: rh }
+                prev.width === rw && prev.height === rh
+                    ? prev
+                    : { width: rw, height: rh }
             );
         };
 
-        // Initial measurement (before ResizeObserver fires).
         const rect = el.getBoundingClientRect();
         applySize(rect.width, rect.height);
 
         if (typeof ResizeObserver === "undefined") return;
 
-        const resizeObserver = new ResizeObserver((entries) => {
+        const ro = new ResizeObserver((entries) => {
             for (const entry of entries) {
-                // borderBoxSize is an array in modern browsers.
                 const box = entry.borderBoxSize?.[0];
                 const w = box ? box.inlineSize : entry.contentRect.width;
                 const h = box ? box.blockSize : entry.contentRect.height;
@@ -127,37 +137,36 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
             }
         });
 
-        resizeObserver.observe(el);
-        return () => resizeObserver.disconnect();
+        ro.observe(el);
+        return () => ro.disconnect();
     }, []);
 
-    // ---------------------------------------------------------------------
-    // 2) Generate the normalized displacement map and apply the scale.
+    const useDisplacement = displacementScale > 0 && elasticity > 0;
+
+    // -----------------------------------------------------------------
+    // Build the displacement map.
     //
-    // feDisplacementMap formula:
-    //   output(x, y) = input(
-    //     x + (R(x,y) - 0.5) * scale,
-    //     y + (G(x,y) - 0.5) * scale
-    //   )
+    // feDisplacementMap: output = input(x + (R-0.5)*scale, y + (G-0.5)*scale)
     //
-    // We encode the raw displacement (dx, dy) as:
+    // Encode raw displacement as:
     //   R = dx / (2 * maxAbs) + 0.5
     //   G = dy / (2 * maxAbs) + 0.5
-    //
     // and set:
     //   scale = 2 * maxAbs * displacementScale / canvasDPI
     //
-    // so the final offset is `dx / canvasDPI * displacementScale` in CSS px.
-    //
-    // Raw displacement is also clamped per-pixel so wide elements (e.g. a
-    // taskbar) cannot produce huge horizontal offsets. The clamp is applied
-    // in canvas pixels based on the desired maximum CSS-pixel displacement.
-    // ---------------------------------------------------------------------
+    // Per-pixel raw displacement is clamped to avoid huge horizontal
+    // offsets on very wide elements (e.g. taskbars).
+    // -----------------------------------------------------------------
     useEffect(() => {
         const canvas = canvasRef.current;
         const feImage = feImageRef.current;
         const feDisplacementMap = feDisplacementMapRef.current;
         if (!canvas || !feImage || !feDisplacementMap) return;
+
+        if (!useDisplacement || width <= 0 || height <= 0) {
+            feDisplacementMap.setAttribute("scale", "0");
+            return;
+        }
 
         const context = canvas.getContext("2d");
         if (!context) return;
@@ -168,13 +177,11 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
         if (canvas.width !== w) canvas.width = w;
         if (canvas.height !== h) canvas.height = h;
 
-        const ds = Math.max(0, displacementScale);
+        const ds = displacementScale;
 
-        // Cap the final displacement to a fraction of the smaller dimension.
-        // This keeps the effect consistent for very wide / very short elements.
         const maxDisplacementPx = Math.min(width, height) * 0.35;
         const maxDisplacementCanvas = maxDisplacementPx * canvasDPI;
-        const maxRaw = ds > 1e-6 ? maxDisplacementCanvas / ds : 0;
+        const maxRaw = maxDisplacementCanvas / ds;
 
         const data = new Uint8ClampedArray(w * h * 4);
         const rawValues = new Float32Array(w * h * 2);
@@ -183,36 +190,33 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
 
         for (let y = 0; y < h; y++) {
             for (let x = 0; x < w; x++) {
-                // Pixel-center UV in [0, 1].
                 const ux = (x + 0.5) / w;
                 const uy = (y + 0.5) / h;
 
                 const ix = ux - 0.5;
                 const iy = uy - 0.5;
 
-                const distanceToEdge = roundedRectSDF(ix, iy, 0.3, 0.2, elasticity);
+                const distanceToEdge = roundedRectSDF(
+                    ix,
+                    iy,
+                    0.3,
+                    0.2,
+                    elasticity
+                );
                 const displacement = smoothStep(0.8, 0, distanceToEdge - 0.15);
                 const scaled = smoothStep(0, 1, displacement);
 
-                // Sample position in UV space, then convert to canvas pixels.
                 const px = ix * scaled + 0.5;
                 const py = iy * scaled + 0.5;
 
                 let dx = px * w - x;
                 let dy = py * h - y;
 
-                // Per-pixel clamp so corners on wide elements do not sample
-                // hundreds of pixels away (which causes visible artifacts).
-                if (maxRaw > 0) {
-                    if (dx > maxRaw) dx = maxRaw;
-                    else if (dx < -maxRaw) dx = -maxRaw;
+                if (dx > maxRaw) dx = maxRaw;
+                else if (dx < -maxRaw) dx = -maxRaw;
 
-                    if (dy > maxRaw) dy = maxRaw;
-                    else if (dy < -maxRaw) dy = -maxRaw;
-                } else {
-                    dx = 0;
-                    dy = 0;
-                }
+                if (dy > maxRaw) dy = maxRaw;
+                else if (dy < -maxRaw) dy = -maxRaw;
 
                 rawValues[rawIndex++] = dx;
                 rawValues[rawIndex++] = dy;
@@ -220,7 +224,6 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
             }
         }
 
-        // Avoid division by zero when displacement is disabled.
         if (!(maxAbs > 1e-6)) maxAbs = 1;
 
         let valueIndex = 0;
@@ -240,47 +243,56 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
         context.putImageData(new ImageData(data, w, h), 0, 0);
 
         const dataUrl = canvas.toDataURL();
-
-        // Set both `href` (SVG 2) and `xlink:href` (older Safari) for compatibility.
         feImage.setAttribute("href", dataUrl);
         feImage.setAttributeNS(XLINK_NS, "xlink:href", dataUrl);
 
-        // Final displacement scale in user-space (CSS) pixels.
         const scale = (2 * maxAbs * ds) / canvasDPI;
         feDisplacementMap.setAttribute("scale", scale.toString());
-    }, [width, height, elasticity, displacementScale, canvasDPI]);
+    }, [width, height, elasticity, displacementScale, useDisplacement]);
 
-    const backdropFilter = `url(#${id}_filter) blur(${blur}px) contrast(${contrast}) brightness(${brightness}) saturate(${saturation})`;
+    // -----------------------------------------------------------------
+    // Styles
+    // -----------------------------------------------------------------
+    const filterUrl = useDisplacement ? `url(#${id}_filter) ` : "";
+    const backdropFilter = `${filterUrl}blur(${blur}px) contrast(${contrast}) brightness(${brightness}) saturate(${saturation})`;
 
     const filterStyle: React.CSSProperties = {
         backdropFilter,
         WebkitBackdropFilter: backdropFilter,
-        boxShadow:
-            shadowIntensity > 0
-                ? `0 4px 8px rgba(0, 0, 0, ${shadowIntensity}), 0 -10px 25px inset rgba(0, 0, 0, 0.15)`
-                : undefined,
+        ...(shadowIntensity > 0
+            ? {
+                boxShadow: `0 4px 8px rgba(0, 0, 0, ${shadowIntensity}), 0 -10px 25px inset rgba(0, 0, 0, 0.15)`,
+            }
+            : {}),
+        ...(borderRadius !== undefined
+            ? { borderRadius: `${borderRadius}px` }
+            : {}),
     };
 
-    if (borderRadius !== undefined) {
-        filterStyle.borderRadius = `${borderRadius}px`;
-    }
+    const mergedStyle: React.CSSProperties = {
+        ...filterStyle,
+        ...style,
+        // Critical filter props should win even if consumer's style has
+        // leftover `backdropFilter: "none"` (as in README example).
+        backdropFilter,
+        WebkitBackdropFilter: backdropFilter,
+    };
 
     return (
         <>
-            {/*
-             * Hidden SVG filter.
-             *
-             * IMPORTANT: use `userSpaceOnUse` with the exact border-box size and
-             * explicit pixel width/height on `feImage`. Using `objectBoundingBox`
-             * with negative margins + percentage `feImage` sizes caused one corner
-             * (top-right) to fall outside the generated displacement map.
-             */}
+            {/* Hidden SVG filter */}
             <svg
                 ref={svgRef}
                 xmlns="http://www.w3.org/2000/svg"
+                xmlnsXlink={XLINK_NS}
                 width="0"
                 height="0"
-                style={{ position: "fixed", top: 0, left: 0, pointerEvents: "none" }}
+                style={{
+                    position: "fixed",
+                    top: 0,
+                    left: 0,
+                    pointerEvents: "none",
+                }}
             >
                 <defs>
                     <filter
@@ -314,7 +326,7 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
                 </defs>
             </svg>
 
-            {/* Hidden canvas used to build the displacement map. */}
+            {/* Hidden canvas for the displacement map */}
             <canvas
                 ref={canvasRef}
                 width={width * canvasDPI}
@@ -322,19 +334,15 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
                 style={{ display: "none" }}
             />
 
-            {/* Main glass container — fully stylable by the consumer. */}
+            {/* Main glass container — polymorphic */}
             <Component
                 ref={containerRef as React.Ref<any>}
                 className={`liquid-glass ${className}`}
-                style={{
-                    ...filterStyle,
-                    ...style,
-                }}
+                style={mergedStyle}
+                {...rest}
             >
                 {children}
             </Component>
         </>
     );
-};
-
-export default LiquidGlass;
+}
