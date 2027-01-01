@@ -140,11 +140,23 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
         const container = containerRef.current;
         if (!container) return;
 
+        const updateSize = () => {
+            const rect = container.getBoundingClientRect();
+            const w = Math.round(rect.width);
+            const h = Math.round(rect.height);
+            if (w > 0) setWidth(w);
+            if (h > 0) setHeight(h);
+        };
+
+        updateSize();
+
         const resizeObserver = new ResizeObserver((entries) => {
             for (const entry of entries) {
-                const { width: newWidth, height: newHeight } = entry.contentRect;
-                setWidth(Math.max(newWidth, 100));
-                setHeight(Math.max(newHeight, 100));
+                const box = entry.borderBoxSize?.[0];
+                const w = box ? box.inlineSize : entry.contentRect.width;
+                const h = box ? box.blockSize : entry.contentRect.height;
+                if (w > 0) setWidth(Math.round(w));
+                if (h > 0) setHeight(Math.round(h));
             }
         });
 
@@ -181,14 +193,17 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
                 <defs>
                     <filter
                         id={`${id}_filter`}
-                        filterUnits="userSpaceOnUse"
+                        filterUnits="objectBoundingBox"
+                        x="-20%" y="-20%" width="140%" height="140%"
                         colorInterpolationFilters="sRGB"
-                        x="0"
-                        y="0"
-                        width={width.toString()}
-                        height={height.toString()}
                     >
-                        <feImage ref={feImageRef} id={`${id}_map`} width={width.toString()} height={height.toString()} />
+                        <feImage
+                            ref={feImageRef}
+                            id={`${id}_map`}
+                            preserveAspectRatio="none"
+                            width="100%"
+                            height="100%"
+                        />
                         <feDisplacementMap
                             ref={feDisplacementMapRef}
                             in="SourceGraphic"
