@@ -1,5 +1,7 @@
+"use client";
+
 import type React from "react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 export interface LiquidGlassProps {
     // Core effect options
@@ -22,8 +24,41 @@ export interface LiquidGlassProps {
     filterId?: string;
 }
 
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+/** Hermite smoothstep between a and b. */
+function smoothStep(a: number, b: number, t: number): number {
+    const x = Math.max(0, Math.min(1, (t - a) / (b - a)));
+    return x * x * (3 - 2 * x);
+}
+
+function length(x: number, y: number): number {
+    return Math.sqrt(x * x + y * y);
+}
+
+/**
+ * Signed distance field for a rounded rectangle centered at (0, 0).
+ * w/h are half-extents in normalized UV space.
+ */
+function roundedRectSDF(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    radius: number
+): number {
+    const qx = Math.abs(x) - w + radius;
+    const qy = Math.abs(y) - h + radius;
+    return (
+        Math.min(Math.max(qx, qy), 0) +
+        length(Math.max(qx, 0), Math.max(qy, 0)) -
+        radius
+    );
+}
+
 const LiquidGlass: React.FC<LiquidGlassProps> = ({
-    borderRadius = undefined,
+    // Default matches README ("20"). Pass 0 explicitly for flat panels.
+    borderRadius = 20,
     blur = 0.25,
     contrast = 1.2,
     brightness = 1.05,
@@ -38,42 +73,87 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
     as: Component = "div",
     filterId,
 }) => {
-    const containerRef = useRef<HTMLDivElement>(null);
-    const svgRef = useRef<SVGSVGElement>(null);
-    const canvasRef = useRef<HTMLCanvasElement>(null);
-    const feImageRef = useRef<SVGFEImageElement>(null);
-    const feDisplacementMapRef = useRef<SVGFEDisplacementMapElement>(null);
+    // Use HTMLElement so the component can be rendered with `as` (div, section, ...).
+    const containerRef = useRef<HTMLElement | null>(null);
+    const svgRef = useRef<SVGSVGElement | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const feImageRef = useRef<SVGFEImageElement | null>(null);
+    const feDisplacementMapRef = useRef<SVGFEDisplacementMapElement | null>(null);
 
     const reactId = useId();
-    const id = filterId || `liquid-glass-${reactId.replace(/:/g, "-")}`;
+    // Sanitize the React id (it contains ":" by default) for use in SVG ids / URLs.
+    const id = filterId || `liquid-glass-${reactId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
 
-    const [width, setWidth] = useState(300);
-    const [height, setHeight] = useState(200);
+    // Start with a reasonable default; ResizeObserver updates it on mount.
+    const [size, setSize] = useState({ width: 300, height: 200 });
+    const { width, height } = size;
+
+    // The displacement map is generated at CSS pixel resolution.
+    // Increase to window.devicePixelRatio for sharper maps on HiDPI displays if needed.
     const canvasDPI = 1;
 
-    // Utility functions (همان قبلی‌ها)
-    const smoothStep = useCallback((a: number, b: number, t: number) => {
-        t = Math.max(0, Math.min(1, (t - a) / (b - a)));
-        return t * t * (3 - 2 * t);
+    // ---------------------------------------------------------------------
+    // 1) Track the element's border-box size.
+    //
+    // We must use borderBoxSize (not contentRect), otherwise padding/borders
+    // make the filter region smaller than the painted element and the edge
+    // (e.g. the top-right corner next to the clock) stays outside the effect.
+    // ---------------------------------------------------------------------
+    useEffect(() => {
+        const el = containerRef.current;
+        if (!el) return;
+
+        const applySize = (w: number, h: number) => {
+            const rw = Math.max(1, Math.round(w));
+            const rh = Math.max(1, Math.round(h));
+            setSize((prev) =>
+                prev.width === rw && prev.height === rh ? prev : { width: rw, height: rh }
+            );
+        };
+
+        // Initial measurement (before ResizeObserver fires).
+        const rect = el.getBoundingClientRect();
+        applySize(rect.width, rect.height);
+
+        if (typeof ResizeObserver === "undefined") return;
+
+        const resizeObserver = new ResizeObserver((entries) => {
+            for (const entry of entries) {
+                // borderBoxSize is an array in modern browsers.
+                const box = entry.borderBoxSize?.[0];
+                const w = box ? box.inlineSize : entry.contentRect.width;
+                const h = box ? box.blockSize : entry.contentRect.height;
+                applySize(w, h);
+            }
+        });
+
+        resizeObserver.observe(el);
+        return () => resizeObserver.disconnect();
     }, []);
 
-    const length = useCallback((x: number, y: number) => Math.sqrt(x * x + y * y), []);
-
-    const roundedRectSDF = useCallback(
-        (x: number, y: number, w: number, h: number, radius: number) => {
-            const qx = Math.abs(x) - w + radius;
-            const qy = Math.abs(y) - h + radius;
-            return (
-                Math.min(Math.max(qx, qy), 0) +
-                length(Math.max(qx, 0), Math.max(qy, 0)) -
-                radius
-            );
-        },
-        [length]
-    );
-
-    const updateShader = useCallback(() => {
-        // ... (کد updateShader قبلی بدون تغییر نگه داشته میشه)
+    // ---------------------------------------------------------------------
+    // 2) Generate the normalized displacement map and apply the scale.
+    //
+    // feDisplacementMap formula:
+    //   output(x, y) = input(
+    //     x + (R(x,y) - 0.5) * scale,
+    //     y + (G(x,y) - 0.5) * scale
+    //   )
+    //
+    // We encode the raw displacement (dx, dy) as:
+    //   R = dx / (2 * maxAbs) + 0.5
+    //   G = dy / (2 * maxAbs) + 0.5
+    //
+    // and set:
+    //   scale = 2 * maxAbs * displacementScale / canvasDPI
+    //
+    // so the final offset is `dx / canvasDPI * displacementScale` in CSS px.
+    //
+    // Raw displacement is also clamped per-pixel so wide elements (e.g. a
+    // taskbar) cannot produce huge horizontal offsets. The clamp is applied
+    // in canvas pixels based on the desired maximum CSS-pixel displacement.
+    // ---------------------------------------------------------------------
+    useEffect(() => {
         const canvas = canvasRef.current;
         const feImage = feImageRef.current;
         const feDisplacementMap = feDisplacementMapRef.current;
@@ -85,104 +165,116 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
         const w = Math.max(1, Math.floor(width * canvasDPI));
         const h = Math.max(1, Math.floor(height * canvasDPI));
 
-        if (w <= 0 || h <= 0) return;
-        if (canvas.width !== w || canvas.height !== h) {
-            canvas.width = w;
-            canvas.height = h;
-        }
+        if (canvas.width !== w) canvas.width = w;
+        if (canvas.height !== h) canvas.height = h;
+
+        const ds = Math.max(0, displacementScale);
+
+        // Cap the final displacement to a fraction of the smaller dimension.
+        // This keeps the effect consistent for very wide / very short elements.
+        const maxDisplacementPx = Math.min(width, height) * 0.35;
+        const maxDisplacementCanvas = maxDisplacementPx * canvasDPI;
+        const maxRaw = ds > 1e-6 ? maxDisplacementCanvas / ds : 0;
 
         const data = new Uint8ClampedArray(w * h * 4);
-        let maxScale = 0;
-        const rawValues: number[] = [];
+        const rawValues = new Float32Array(w * h * 2);
+        let maxAbs = 0;
+        let rawIndex = 0;
 
-        for (let i = 0; i < data.length; i += 4) {
-            const x = (i / 4) % w;
-            const y = Math.floor(i / 4 / w);
-            const uv = { x: x / w, y: y / h };
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                // Pixel-center UV in [0, 1].
+                const ux = (x + 0.5) / w;
+                const uy = (y + 0.5) / h;
 
-            const ix = uv.x - 0.5;
-            const iy = uv.y - 0.5;
-            const distanceToEdge = roundedRectSDF(ix, iy, 0.3, 0.2, elasticity);
-            const displacement = smoothStep(0.8, 0, distanceToEdge - 0.15);
-            const scaled = smoothStep(0, 1, displacement);
+                const ix = ux - 0.5;
+                const iy = uy - 0.5;
 
-            const pos = {
-                x: ix * scaled + 0.5,
-                y: iy * scaled + 0.5,
-            };
+                const distanceToEdge = roundedRectSDF(ix, iy, 0.3, 0.2, elasticity);
+                const displacement = smoothStep(0.8, 0, distanceToEdge - 0.15);
+                const scaled = smoothStep(0, 1, displacement);
 
-            const dx = pos.x * w - x;
-            const dy = pos.y * h - y;
+                // Sample position in UV space, then convert to canvas pixels.
+                const px = ix * scaled + 0.5;
+                const py = iy * scaled + 0.5;
 
-            maxScale = Math.max(maxScale, Math.abs(dx), Math.abs(dy));
-            rawValues.push(dx, dy);
+                let dx = px * w - x;
+                let dy = py * h - y;
+
+                // Per-pixel clamp so corners on wide elements do not sample
+                // hundreds of pixels away (which causes visible artifacts).
+                if (maxRaw > 0) {
+                    if (dx > maxRaw) dx = maxRaw;
+                    else if (dx < -maxRaw) dx = -maxRaw;
+
+                    if (dy > maxRaw) dy = maxRaw;
+                    else if (dy < -maxRaw) dy = -maxRaw;
+                } else {
+                    dx = 0;
+                    dy = 0;
+                }
+
+                rawValues[rawIndex++] = dx;
+                rawValues[rawIndex++] = dy;
+                maxAbs = Math.max(maxAbs, Math.abs(dx), Math.abs(dy));
+            }
         }
 
-        maxScale *= 0.5 * displacementScale;
+        // Avoid division by zero when displacement is disabled.
+        if (!(maxAbs > 1e-6)) maxAbs = 1;
 
-        let index = 0;
+        let valueIndex = 0;
         for (let i = 0; i < data.length; i += 4) {
-            const r = rawValues[index++] / maxScale + 0.5;
-            const g = rawValues[index++] / maxScale + 0.5;
-            data[i] = r * 255;
-            data[i + 1] = g * 255;
+            const dx = rawValues[valueIndex++];
+            const dy = rawValues[valueIndex++];
+
+            const r = dx / (2 * maxAbs) + 0.5;
+            const g = dy / (2 * maxAbs) + 0.5;
+
+            data[i] = Math.round(Math.max(0, Math.min(1, r)) * 255);
+            data[i + 1] = Math.round(Math.max(0, Math.min(1, g)) * 255);
             data[i + 2] = 0;
             data[i + 3] = 255;
         }
 
         context.putImageData(new ImageData(data, w, h), 0, 0);
-        feImage.setAttributeNS("http://www.w3.org/1999/xlink", "href", canvas.toDataURL());
-        feDisplacementMap.setAttribute("scale", (maxScale / canvasDPI).toString());
-    }, [width, height, displacementScale, elasticity, roundedRectSDF, smoothStep]);
 
-    // Resize Observer
-    useEffect(() => {
-        const container = containerRef.current;
-        if (!container) return;
+        const dataUrl = canvas.toDataURL();
 
-        const updateSize = () => {
-            const rect = container.getBoundingClientRect();
-            const w = Math.round(rect.width);
-            const h = Math.round(rect.height);
-            if (w > 0) setWidth(w);
-            if (h > 0) setHeight(h);
-        };
+        // Set both `href` (SVG 2) and `xlink:href` (older Safari) for compatibility.
+        feImage.setAttribute("href", dataUrl);
+        feImage.setAttributeNS(XLINK_NS, "xlink:href", dataUrl);
 
-        updateSize();
+        // Final displacement scale in user-space (CSS) pixels.
+        const scale = (2 * maxAbs * ds) / canvasDPI;
+        feDisplacementMap.setAttribute("scale", scale.toString());
+    }, [width, height, elasticity, displacementScale, canvasDPI]);
 
-        const resizeObserver = new ResizeObserver((entries) => {
-            for (const entry of entries) {
-                const box = entry.borderBoxSize?.[0];
-                const w = box ? box.inlineSize : entry.contentRect.width;
-                const h = box ? box.blockSize : entry.contentRect.height;
-                if (w > 0) setWidth(Math.round(w));
-                if (h > 0) setHeight(Math.round(h));
-            }
-        });
-
-        resizeObserver.observe(container);
-        return () => resizeObserver.disconnect();
-    }, []);
-
-    // Update shader when needed
-    useEffect(() => {
-        updateShader();
-    }, [updateShader]);
+    const backdropFilter = `url(#${id}_filter) blur(${blur}px) contrast(${contrast}) brightness(${brightness}) saturate(${saturation})`;
 
     const filterStyle: React.CSSProperties = {
-        backdropFilter: `url(#${id}_filter) blur(${blur}px) contrast(${contrast}) brightness(${brightness}) saturate(${saturation})`,
-        boxShadow: shadowIntensity > 0
-            ? `0 4px 8px rgba(0, 0, 0, ${shadowIntensity}), 0 -10px 25px inset rgba(0, 0, 0, 0.15)`
-            : undefined,
+        backdropFilter,
+        WebkitBackdropFilter: backdropFilter,
+        boxShadow:
+            shadowIntensity > 0
+                ? `0 4px 8px rgba(0, 0, 0, ${shadowIntensity}), 0 -10px 25px inset rgba(0, 0, 0, 0.15)`
+                : undefined,
     };
 
-    if (borderRadius) {
+    if (borderRadius !== undefined) {
         filterStyle.borderRadius = `${borderRadius}px`;
     }
 
     return (
         <>
-            {/* SVG Filter - Hidden */}
+            {/*
+             * Hidden SVG filter.
+             *
+             * IMPORTANT: use `userSpaceOnUse` with the exact border-box size and
+             * explicit pixel width/height on `feImage`. Using `objectBoundingBox`
+             * with negative margins + percentage `feImage` sizes caused one corner
+             * (top-right) to fall outside the generated displacement map.
+             */}
             <svg
                 ref={svgRef}
                 xmlns="http://www.w3.org/2000/svg"
@@ -193,16 +285,22 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
                 <defs>
                     <filter
                         id={`${id}_filter`}
-                        filterUnits="objectBoundingBox"
-                        x="-20%" y="-20%" width="140%" height="140%"
+                        filterUnits="userSpaceOnUse"
+                        primitiveUnits="userSpaceOnUse"
                         colorInterpolationFilters="sRGB"
+                        x={0}
+                        y={0}
+                        width={width}
+                        height={height}
                     >
                         <feImage
                             ref={feImageRef}
                             id={`${id}_map`}
+                            x={0}
+                            y={0}
+                            width={width}
+                            height={height}
                             preserveAspectRatio="none"
-                            width="100%"
-                            height="100%"
                         />
                         <feDisplacementMap
                             ref={feDisplacementMapRef}
@@ -210,12 +308,13 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
                             in2={`${id}_map`}
                             xChannelSelector="R"
                             yChannelSelector="G"
+                            scale={0}
                         />
                     </filter>
                 </defs>
             </svg>
 
-            {/* Hidden Canvas */}
+            {/* Hidden canvas used to build the displacement map. */}
             <canvas
                 ref={canvasRef}
                 width={width * canvasDPI}
@@ -223,9 +322,9 @@ const LiquidGlass: React.FC<LiquidGlassProps> = ({
                 style={{ display: "none" }}
             />
 
-            {/* Main Glass Container - Fully Customizable */}
+            {/* Main glass container — fully stylable by the consumer. */}
             <Component
-                ref={containerRef}
+                ref={containerRef as React.Ref<any>}
                 className={`liquid-glass ${className}`}
                 style={{
                     ...filterStyle,
